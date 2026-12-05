@@ -143,12 +143,10 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._set_running_state(False)
 
-        #ADDED LINES OVER HEREEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE
         self.projection_shortcut = QShortcut(QKeySequence(Qt.Key.Key_M), self)
         self.projection_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
         self.projection_shortcut.activated.connect(self._toggle_projection_mode)
 
-    #ADDED LINES OVER HEREEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE
     def _toggle_projection_mode(self):
         if not self.ipc.is_connected():
             return
@@ -310,8 +308,6 @@ class MainWindow(QMainWindow):
             lambda checked: self.ipc.send(f"set freeze {'true' if checked else 'false'}")
         )
         row1.addWidget(self.freeze_checkbox)
-
-        #ADDED LINES OVER HEREEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE
         row1.addWidget(QLabel("M: toggle projection mode"))
 
         row1.addWidget(QLabel("Haptic mode:"))
