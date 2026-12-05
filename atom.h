@@ -2,6 +2,7 @@
 #define ATOM_H
 
 #include "chai3d.h"
+#include <atomic>
 #include <queue>
 
 using namespace std;
@@ -13,6 +14,7 @@ class Atom : public cShapeSphere {
         bool current;
         bool repeating;
         bool selected;
+        static std::atomic<int> selectionRevision;
         cVector3d velocity;
         cVector3d force;
         cVector3d prevForce;
@@ -78,6 +80,7 @@ class Atom : public cShapeSphere {
          * @return true if the atom is selected, false otherwise
          */
         bool isSelected() const;
+        static int getSelectionRevision() { return selectionRevision.load(); }
 
         /**
          * @brief Sets if the atom should be selected

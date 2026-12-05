@@ -263,8 +263,13 @@ bool Atom::isSelected() const {
     return selected; 
 }
 
+std::atomic<int> Atom::selectionRevision{0};
+
 void Atom::setSelected(bool newSelected) {
-    selected = newSelected;
+    if (selected != newSelected) {
+        selected = newSelected;
+        selectionRevision++;
+    }
     refreshMaterial(this);
 }
 

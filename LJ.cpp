@@ -976,8 +976,15 @@ void initializeHelpPanel() {
  * @brief Retrieves a vector of selected atoms
  * @return a vector of selected atoms
  */
-std::vector<Atom*> getSelectedAtoms() {
-  std::vector<Atom*> selected;
+const std::vector<Atom*>& getSelectedAtoms() {
+  static std::vector<Atom*> selected;
+  static int cachedRevision = 0;
+  if (!selected.empty() && cachedRevision == Atom::getSelectionRevision()) {
+    return selected;
+  }
+
+  std::lock_guard<std::recursive_mutex> lock(sceneMutex);
+  selected.clear();
   for (Atom* atom : atoms) {
     if (atom->isSelected()) {
       selected.push_back(atom);
@@ -987,6 +994,7 @@ std::vector<Atom*> getSelectedAtoms() {
     selected.push_back(atoms[currentIndex]);
     atoms[currentIndex]->setSelected(true);
   }
+  cachedRevision = Atom::getSelectionRevision();
   return selected;
 }
 
@@ -1281,7 +1289,7 @@ chai3d::cVector3d stepSim(const chai3d::cVector3d &requestedPosition, const doub
   }
   Atom *current = atoms[currentIndex];
   chai3d::cVector3d position = hasHapticDevice ? requestedPosition : current->getLatestPos();
-  std::vector<Atom*> selectedAtoms = getSelectedAtoms();
+  const std::vector<Atom*>& selectedAtoms = getSelectedAtoms();
 
   chai3d::cVector3d currentPosition(0,0,0);
   chai3d::cVector3d hapticForce(0, 0, 0);
