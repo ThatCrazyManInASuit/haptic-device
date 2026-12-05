@@ -18,7 +18,7 @@ Run with:  python -m launcher.main
 """
 import sys
 
-from PyQt6.QtGui import QKeySequence, QShortcut
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtCore importQProcess, QProcessEnvironment, QTimer, Qt
 from PySide6.QtWidgets import (
     QApplication,
@@ -63,7 +63,7 @@ from pathlib import Path
 import os
 import sys
 
-from PyQt6.QtGui import QKeySequence, QShortcut
+from PySide6.QtGui import QKeySequence, QShortcut
 
 from PySide6.QtCore import QProcess, QProcessEnvironment, QTimer, Qt
 from PySide6.QtWidgets import (

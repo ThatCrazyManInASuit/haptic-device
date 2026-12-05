@@ -13,12 +13,14 @@ struct AseStructureData {
     std::vector<std::array<double, 3>> positions;
     std::vector<int> atomicNumbers;
     std::array<double, 9> cell = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    std::array<double, 9> reducedCell{};
     std::array<int, 3> pbc = {0, 0, 0};
     std::vector<double> radii;
   };
 
 AseStructureData loadAseStructure(const std::string& filename,
-                                  const std::array<int, 3>& repeat = {1, 1, 1});
+                                  const std::array<int, 3>& repeat = {1, 1, 1},
+                                  const std::string& pbcMode = "keep");
 
 ////// Base class for all calculators
 class Calculator {

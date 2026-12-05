@@ -338,8 +338,11 @@ void keyCallback(GLFWwindow *a_window, int a_key, int a_scancode, int a_action, 
     unanchorAllAtoms();
   } else if (a_key == GLFW_KEY_S) {
     saveScreenshot();
+  } else if (a_key == GLFW_KEY_M && a_action == GLFW_PRESS) {
+    projectionModeToggle();
   } else if (a_key == GLFW_KEY_SPACE) {
-    freezeAtoms = !freezeAtoms;
+    std::lock_guard<std::recursive_mutex> lock(sceneMutex);
+    setLiveFreeze(!freezeAtoms.load());
   } else if (a_key == GLFW_KEY_1 && a_action == GLFW_PRESS) {  // toggle atom rendering
     renderAtoms = !renderAtoms;
   } else if (a_key == GLFW_KEY_2 && a_action == GLFW_PRESS) {  // toggle force vector rendering
@@ -553,9 +556,11 @@ void mouseButtonCallback(GLFWwindow *a_window, int a_button, int a_action,
         selectAtomsInBox();
         setSelectionBoxVisible(false);
         mouseState = MOUSE_IDLE;
+        selectedAtom = nullptr;
     } else {
         setSelectionBoxVisible(false);
         mouseState = MOUSE_IDLE;
+        selectedAtom = nullptr;
     }
 }
 

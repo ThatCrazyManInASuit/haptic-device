@@ -7,6 +7,7 @@
 #include "utility.h"
 #include "slider.h"
 
+#include <Eigen/QR>
 #include <GLFW/glfw3.h>
 #include <math.h>
 #include <unistd.h>
@@ -97,7 +98,8 @@ chai3d::cGenericHapticDevicePtr hapticDevice; // a pointer to the current haptic
 
 std::atomic<HapticMode> hapticMode(HapticMode::Position);
 HapticMode restoreMode = HapticMode::Position;
-std::atomic<bool> projRequest(false);
+bool projRequest = false;
+Atom *prevSelectedAtom = nullptr;
 
 // simulation time step in seconds; overridable at launch via
 // HAPTIC_DEVICE_TIME_STEP and changeable live via the IPC "set timestep" command
@@ -127,14 +129,11 @@ bool repeatChanged = false;
 // atom objects
 std::vector<Atom *> atoms;
 
-//variables related to projection mode and ghost atoms
+// Projection ghosts and the reduced periodic basis cached at structure load.
 std::vector<Atom *> ghostAtoms;
-double largestDiameter = 0;
-Atom** sortedPointers;
-Atom** sortedNonGhostPointers;
-Atom** sortedGhostPointers;
-int* ghostIndicies;
-size_t sortedPointersSize;
+static Eigen::Matrix3d projectionCell = Eigen::Matrix3d::Zero();
+static Eigen::Matrix3d projectionFractional = Eigen::Matrix3d::Zero();
+static std::vector<Eigen::Vector3d> projectionImageShifts;
 
 chai3d::cWorld *simulationWorld = nullptr;
 chai3d::cTexture2dPtr atomTexture;
@@ -686,8 +685,12 @@ Atom* initializeAtom(chai3d::cWorld* world, chai3d::cTexture2dPtr texture, int a
  * @param argc how many arguments were passed into the simulation
  * @param argv array of characters that make up the arguments
  */
+static void initializeProjectionCell(const std::array<double, 9>& reducedCell,
+                                     const std::array<int, 3>& pbc);
+
 void placeAtomsAse(chai3d::cWorld* world, std::array<double, 9>& aseCell,
-    std::array<int, 3>& asePbc, chai3d::cTexture2dPtr texture, int argc, char *argv[]) {
+    std::array<int, 3>& asePbc, chai3d::cTexture2dPtr texture, int argc, char *argv[],
+    const std::string& pbcMode) {
   AseStructureData structure;
   // Optional repeat factors: argv[6]=x, argv[7]=y, argv[8]=z. Each defaults to
   // 1 if not given, and values < 1 are ignored (they would zero out the cell).
@@ -700,18 +703,20 @@ void placeAtomsAse(chai3d::cWorld* world, std::array<double, 9>& aseCell,
       }
     }
   }
+
   try {
-    structure = loadAseStructure(argv[2], repeat);
+    structure = loadAseStructure(argv[2], repeat, pbcMode);
   } catch (const std::exception &ex) {
     close();
     throw std::runtime_error(ex.what());
   }
+  
   const std::vector<std::array<double, 3>> &positions = structure.positions;
   const std::vector<int> &startingAtomicNrs = structure.atomicNumbers;
   const std::vector<double> &startingRadii = structure.radii;
-  // comment out below for no pbc
   aseCell = structure.cell;
   asePbc = structure.pbc;
+  initializeProjectionCell(structure.reducedCell, asePbc);
   const int nAtoms = static_cast<int>(positions.size());
   chai3d::cVector3d centerPos;
   for (int i = 0; i < nAtoms; i++) {
@@ -751,7 +756,8 @@ void placeAtomsAse(chai3d::cWorld* world, std::array<double, 9>& aseCell,
  * @param argc how many arguments were passed into the simulation
  * @param argv array of characters that make up the arguments
  */
-void placeAtoms(chai3d::cWorld* world, std::array<double, 9>& aseCell, std::array<int, 3>& asePbc, int argc, char *argv[]) {
+void placeAtoms(chai3d::cWorld* world, std::array<double, 9>& aseCell,
+    std::array<int, 3>& asePbc, int argc, char *argv[], const std::string& pbcMode) {
     atomTexture = chai3d::cTexture2d::create(); // create texture
   // load texture file
   bool fileload = loadChaiResource([&](const char *path)
@@ -764,6 +770,9 @@ void placeAtoms(chai3d::cWorld* world, std::array<double, 9>& aseCell, std::arra
 
   // either no additional arguments were given or second argument was an integer
   if (argc == 2 || isNumber(argv[2])) {
+    if (pbcMode == "on") {
+      asePbc = {1, 1, 1};
+    }
     // k is the number of atoms surrounding the current center atom.
     int k = argc > 2 ? atoi(argv[2]) : 5;
     if (k < 0) {
@@ -784,7 +793,7 @@ void placeAtoms(chai3d::cWorld* world, std::array<double, 9>& aseCell, std::arra
       }
     }
   } else // read in specified file
-    placeAtomsAse(world, aseCell, asePbc, atomTexture, argc, argv);
+    placeAtomsAse(world, aseCell, asePbc, atomTexture, argc, argv, pbcMode);
 
   // Done reading any sort of info.
   for (int i = 0; i < atoms.size(); i++) {
@@ -1292,6 +1301,9 @@ chai3d::cVector3d positionModeUpdateSelectedGroup(const std::vector<Atom*> &sele
 
 void makeGhostAtoms(float transparency, double mass, const std::vector<Atom*> &selectedAtoms);
 void deleteGhostAtoms();
+void projectionModeInit(const std::vector<Atom*> &selectedAtoms);
+void projectionModeOff();
+void projectionModeUpdate(chai3d::cVector3d position, const double timeInterval);
 
 /**
  * @brief Advances the atom simulation by one timestep and returns the haptic force.
@@ -1303,27 +1315,44 @@ void deleteGhostAtoms();
  */
 chai3d::cVector3d stepSim(const chai3d::cVector3d &requestedPosition, const double timeInterval,
                         const bool hasHapticDevice) {
-  if (atoms.empty()) {
-    return chai3d::cVector3d(0.0, 0.0, 0.0);
-  }
-  Atom *current = atoms[currentIndex];
-  chai3d::cVector3d position = hasHapticDevice ? requestedPosition : current->getLatestPos();
-  std::vector<Atom*> selectedAtoms = getSelectedAtoms();
+  chai3d::cVector3d position;
+  std::vector<Atom*> selectedAtoms;
+  {
+    std::lock_guard<std::recursive_mutex> lock(sceneMutex);
+    if (atoms.empty()) {
+      return chai3d::cVector3d(0.0, 0.0, 0.0);
+    }
+    Atom *current = atoms[currentIndex];
+    position = hasHapticDevice ? requestedPosition : current->getLatestPos();
+    selectedAtoms = getSelectedAtoms();
 
-  bool isProjMode = hapticMode.load() == HapticMode::Projection;
-  bool storeProjRequest = projRequest; //local copy of projRequest
+    const bool isProjectionMode = hapticMode.load() == HapticMode::Projection;
+    bool storeProjRequest = projRequest; //local copy of projRequest
 
-  if(storeProjRequest != isProjMode) {
-    if(storeProjRequest) {
-      restoreMode = hapticMode;
-      restoreFreeze = freezeAtoms;
+    if (storeProjRequest && !isProjectionMode) {
+      restoreMode = hapticMode.load();
+      restoreFreeze = freezeAtoms.load();
       hapticMode.store(HapticMode::Projection);
       freezeAtoms.store(true);
       projectionModeInit(selectedAtoms);
-    } else {
-      hapticMode.store(restoreMode);
-        freezeAtoms.store(restoreFreeze);
-        projectionModeOff();
+      
+    } else if (!storeProjRequest && isProjectionMode) {
+      //scan for all of the ghosts to make sure none are selected
+      if(prevSelectedAtom == nullptr || prevSelectedAtom != selectedAtom) {
+        const bool mouseHasGhostSelected =
+          selectedAtom != nullptr &&
+          std::find(ghostAtoms.begin(), ghostAtoms.end(), 
+              selectedAtom) != ghostAtoms.end();
+
+        if (!mouseHasGhostSelected) {
+          projectionModeOff();
+          freezeAtoms.store(restoreFreeze);
+          hapticMode.store(restoreMode);
+          prevSelectedAtom = nullptr;
+        } else {
+          prevSelectedAtom = selectedAtom;
+        }
+      }
     }
   }
 
@@ -1341,6 +1370,12 @@ chai3d::cVector3d stepSim(const chai3d::cVector3d &requestedPosition, const doub
     double potentialEnergy = forcesVec[atoms.size()][0];
     if (std::isfinite(potentialEnergy)) {
       lastPotentialEnergy = potentialEnergy;
+    }
+
+    std::lock_guard<std::recursive_mutex> lock(sceneMutex);
+    selectedAtoms = getSelectedAtoms();
+    if (!hasHapticDevice) {
+      position = atoms[currentIndex]->getLatestPos();
     }
 
     for (int i = 0; i < atoms.size(); i++) {
@@ -1433,11 +1468,6 @@ void makeGhostAtoms(float transparency, double mass, const std::vector<Atom*> &s
 }
 
 void deleteGhostAtoms() {
-  delete[] sortedGhostPointers;
-  delete[] sortedNonGhostPointers;
-  delete[] ghostIndicies;
-  delete[] sortedPointers;
-
   std::lock_guard<std::recursive_mutex> lock(sceneMutex);
   for (Atom *ghost : ghostAtoms) {
     if (!ghost) {
@@ -1459,46 +1489,7 @@ void deleteGhostAtoms() {
 }
 
 void projectionModeInit(const std::vector<Atom*> &selectedAtoms) {
-  std::lock_guard<std::recursive_mutex> lock(sceneMutex);
   makeGhostAtoms(0.45f, 1.0, selectedAtoms);
-
-  //copy the ghost atoms into the sortedGhostPointers list and sort
-  sortedGhostPointers = new Atom*[ghostAtoms.size()];
-  std::copy(ghostAtoms.begin(), ghostAtoms.end(), sortedGhostPointers);
-  if (ghostAtoms.size() > 1) {
-    std::sort(sortedGhostPointers, sortedGhostPointers + ghostAtoms.size(),
-    [](const Atom* a, const Atom* b) {
-      return a->getMinXPos() < b->getMinXPos();
-    });
-  }
-
-  //copy the non ghost atoms into sortedNonGhostPointers list and sort
-  sortedNonGhostPointers = new Atom*[atoms.size()];
-  std::copy(atoms.begin(), atoms.end(), sortedNonGhostPointers);
-  std::sort(sortedNonGhostPointers, sortedNonGhostPointers + atoms.size(), 
-  [](const Atom* a, const Atom* b) {
-    return a->getMinXPos() < b->getMinXPos();
-  });
-
-  //sort the sortedNonGhostPointers and sortedGhostPointers together
-  //store into sortedPointers
-  ghostIndicies = new int[ghostAtoms.size()]; //just initialize
-  
-  sortedPointersSize = atoms.size() + ghostAtoms.size();
-  sortedPointers = new Atom*[sortedPointersSize];
-  mergeSortAtoms(sortedNonGhostPointers, sortedGhostPointers,
-    sortedPointers, atoms.size(), ghostAtoms.size(), ghostIndicies);
-  
-  //find the largest diameter
-  largestDiameter = 0;
-  for (int i = 0; i < sortedPointersSize; ++i) {
-    Atom* atom = sortedPointers[i];
-    double diameter = atom->getRadius() * 2;
-
-    if(diameter > largestDiameter) {
-      largestDiameter = diameter;
-    }
-  }
 }
 
 void projectionModeOff() {
@@ -1506,178 +1497,86 @@ void projectionModeOff() {
   deleteGhostAtoms();
 }
 
+static void initializeProjectionCell(const std::array<double, 9>& reducedCell,
+                                     const std::array<int, 3>& pbc) {
+  // ASE stores cell vectors as consecutive rows. Eigen maps them as columns.
+  projectionCell = DIST_SCALE * Eigen::Map<const Eigen::Matrix3d>(reducedCell.data());
+  projectionImageShifts.clear();
+
+  std::array<int, 3> periodic{};
+  int dimensions = 0;
+  for (int axis = 0; axis < 3; ++axis) {
+    if (pbc[axis] && projectionCell.col(axis).squaredNorm() > 0.0) {
+      periodic[axis] = 1;
+      ++dimensions;
+    } else {
+      projectionCell.col(axis).setZero();
+    }
+  }
+  if (dimensions == 0) {
+    return;
+  }
+
+  // Project onto the periodic subspace, which may have only one or two vectors.
+  const auto basis = projectionCell.colPivHouseholderQr();
+  if (basis.rank() != dimensions) {
+    throw std::runtime_error("Periodic cell vectors must be linearly independent.");
+  }
+  projectionFractional = basis.solve(Eigen::Matrix3d::Identity());
+
+  // After wrapping into a Minkowski-reduced cell, the nearest image lies among
+  // these neighboring translations. Nonperiodic axes contribute no shifts.
+  for (int x = -periodic[0]; x <= periodic[0]; ++x) {
+    for (int y = -periodic[1]; y <= periodic[1]; ++y) {
+      for (int z = -periodic[2]; z <= periodic[2]; ++z) {
+        if (x || y || z) {
+          projectionImageShifts.emplace_back(projectionCell * Eigen::Vector3d(x, y, z));
+        }
+      }
+    }
+  }
+}
+
+chai3d::cVector3d getMinDistBetweenAtoms(const Atom* atomA, const Atom* atomB) {
+  const chai3d::cVector3d delta = atomA->getLatestPos() - atomB->getLatestPos();
+  if (projectionImageShifts.empty()) {
+    return delta;
+  }
+
+  const Eigen::Vector3d displacement(delta.x(), delta.y(), delta.z());
+  const Eigen::Vector3d fractional = projectionFractional * displacement;
+  const Eigen::Vector3d wrapped =
+      displacement - projectionCell * fractional.array().floor().matrix();
+  Eigen::Vector3d nearest = wrapped;
+  double nearestSquared = nearest.squaredNorm();
+  for (const Eigen::Vector3d& shift : projectionImageShifts) {
+    const Eigen::Vector3d candidate = wrapped + shift;
+    const double candidateSquared = candidate.squaredNorm();
+    if (candidateSquared < nearestSquared) {
+      nearest = candidate;
+      nearestSquared = candidateSquared;
+    }
+  }
+  return chai3d::cVector3d(nearest.x(), nearest.y(), nearest.z());
+}
+
+void checkAllGhostCollisions(void (*handleCollision)(Atom*) = nullptr) {
+  for (Atom* ghost : ghostAtoms) {
+    for (const Atom* atom : atoms) {
+      const auto delta = getMinDistBetweenAtoms(atom, ghost);
+      const double radiusSum = atom->getRadius() + ghost->getRadius();
+      if (delta.lengthsq() <= radiusSum * radiusSum && handleCollision) {
+        handleCollision(ghost);
+      }
+    }
+  }
+}
+
 void projectionModeUpdate(chai3d::cVector3d position, const double timeInterval) {
   std::lock_guard<std::recursive_mutex> lock(sceneMutex);
 
   forceModeUpdateSelectedGroup(ghostAtoms, position, timeInterval);
-
-  std::sort(sortedGhostPointers, sortedGhostPointers + ghostAtoms.size(),
-      [](const Atom* a, const Atom* b) {
-        return a->getMinXPos() < b->getMinXPos();
-      });
-
-  mergeSortAtoms(sortedNonGhostPointers, sortedGhostPointers, sortedPointers,
-      sortedPointersSize - ghostAtoms.size(), ghostAtoms.size(), ghostIndicies);
-
-  checkAllGhostCollisions(sortedPointers, sortedPointersSize, largestDiameter);
-}
-
-//size is passed in because atom's rendered size does not have to be equal
-//to the size being checked within the collision, which will often be 
-//smaller than the rendered size 
-bool checkCollision(const Atom* a, const Atom* b, double sizeA, double sizeB) {
-  chai3d::cVector3d aPos= a->getLatestPos();
-  chai3d::cVector3d bPos = b->getLatestPos();
-  distX = aPos.x() - bPos.x();
-  distY = aPos.y() - bPos.y();
-  distZ = aPos.z() - bPos.z();
-
-  addedSizes = sizeA + sizeB;
-
-  //check if distance^2 <= addedSizes^2
-  return (((distX*distX) + (distY*distY) + (distZ*distZ)) <= 
-      ((addedSizes * addedSizes)));
-}
-
-void checkAllGhostCollisions(Atom* sortedPointers[], int sortedPointersSize, 
-  double largestDiameter, void (*handleCollision)(Atom*)) {
-
-  if (sortedPointersSize <= 1) return;
-
-  int numGhostAtoms = ghostAtoms.size();
-  for(int i = 0; i < numGhostAtoms; i++) {
-
-    int ghostAtomInd = ghostIndicies[i];
-
-    //check to the left of the atoms
-    int j = (ghostAtomInd - 1 + sortedPointersSize) % sortedPointersSize;
-    while(j != ghostAtomInd) {
-      Atom *atomA = sortedPointers[j];
-      Atom *atomB = sortedPointers[ghostAtomInd];
-
-      chai3d::cVector3d wrappedDelta = getMinDistBetweenAtoms(atomA, atomB);
-      double distX = wrappedDelta.x();
-
-      if (std::abs(distX - atomA->getRadius() + atomB->getRadius()) > largestDiameter) {
-        break; //stop checking more atoms in the list
-      }
-
-      if((wrappedDelta.length() <= atomA->getRadius() + atomB->getRadius())) {
-        //do whatever the user wants with the ghost atom
-        handleCollision(atomB);
-      }
-      
-      j = (j - 1 + sortedPointersSize) % sortedPointersSize;
-    }
-
-    //check to the right of the atoms
-    j = (ghostAtomInd + 1) % sortedPointersSize;
-    while(j != ghostAtomInd) {
-      Atom *atomA = sortedPointers[j];
-      Atom *atomB = sortedPointers[ghostAtomInd];
-
-      chai3d::cVector3d wrappedDelta = getMinDistBetweenAtoms(atomA, atomB);
-      double distX = wrappedDelta.x();
-
-      if (std::abs(distX - atomA->getRadius() + atomB->getRadius()) > largestDiameter) {
-        break; //stop checking more atoms in the list
-      }
-
-      if((wrappedDelta.length() <= atomA->getRadius() + atomB->getRadius())) {
-        //do whatever the user wants with the ghost atom
-        handleCollision(atomB);
-      }
-      j = (j + 1) % sortedPointersSize;
-    }
-  }
-}
-
-//assumes that sortedNonGhosts[] and sortedGhosts[] are ALREADY SORTED
-void mergeSortAtoms(Atom* sortedNonGhosts[], Atom* sortedGhosts[],
-    Atom* sortedAllAtoms[], int numNonGhosts, int numGhosts,
-    int ghostIndicies[]) {
-
-  //assume sortedAllAtoms is initialized to numNonGhosts+numGhosts slots
-  int i = 0;
-  int j = 0;
-  int k = 0;
-
-  while (i < numNonGhosts && j < numGhosts) {
-      Atom* a = sortedNonGhosts[i];
-      Atom* b = sortedGhosts[j];
-
-      if (a->getMinXPos() <= b->getMinXPos()) {
-          sortedAllAtoms[k++] = sortedNonGhosts[i++];
-      } else {
-          sortedAllAtoms[k] = sortedGhosts[j];
-          ghostIndicies[j] = k;
-          j++;
-          k++;
-      }
-  }
-
-  while (i < numNonGhosts) {
-      sortedAllAtoms[k++] = sortedNonGhosts[i++];
-  }
-
-  while (j < numGhosts) {
-      sortedAllAtoms[k] = sortedGhosts[j];
-      ghostIndicies[j] = k;
-      j++;
-      k++;
-  }
-}
-
-//ONLY WORKS FOR RECTANGULAR PERIODIC BOUNDARIES FOR NOW!!!
-//doesn't work for tilted boundaries yet
-chai3d::cVector3d getMinDistBetweenAtoms(Atom *atomA, Atom *atomB) {
-  chai3d::cVector3d a(aseCell[0], aseCell[1], aseCell[2]);
-  chai3d::cVector3d b(aseCell[3], aseCell[4], aseCell[5]);
-  chai3d::cVector3d c(aseCell[6], aseCell[7], aseCell[8]);
-  a *= DIST_SCALE;
-  b *= DIST_SCALE;
-  c *= DIST_SCALE;
-
-  const chai3d::cVector3d atomDelta = atomA->getLocalPos() - atomB->getLocalPos();
-
-  const chai3d::cVector3d bc = chai3d::cCross(b, c);
-  const chai3d::cVector3d ca = chai3d::cCross(c, a);
-  const chai3d::cVector3d ab = chai3d::cCross(a, b);
-
-  const double volume = chai3d::cDot(a, bc);
-
-  if (std::abs(volume) < 1e-12) {
-    throw std::runtime_error("Cannot calculate periodic distance: cell is singular");
-  }
-
-  // Convert the displacement to fractional cell coordinates.
-  double fx = chai3d::cDot(atomDelta, bc) / volume;
-  double fy = chai3d::cDot(atomDelta, ca) / volume;
-  double fz = chai3d::cDot(atomDelta, ab) / volume;
-
-  // Shift by whole cell lengths along periodic directions to use the
-  // nearest image of atom B relative to atom A.
-  if (asePbc[0]) {
-    fx -= round(fx);
-  }
-  if (asePbc[1]) {
-    fy -= round(fy);
-  }
-  if (asePbc[2]) {
-    fz -= round(fz);
-  }
-
-  // Convert the minimum-image displacement back to world coordinates.
-  const chai3d::cVector3d wrappedDelta (
-    fx * a[0] + fy * b[0] + fz * c[0],
-    fx * a[1] + fy * b[1] + fz * c[1],
-    fx * a[2] + fy * b[2] + fz * c[2]
-  );
-
-  //how to get the distance and the distanceX between atoms
-  // const double centerDistance = sqrt(dot(wrappedDelta, wrappedDelta));
-  // const double distanceX = std::abs(wrappedDelta.x());
-  return wrappedDelta;
+  checkAllGhostCollisions();
 }
 
 /**
@@ -1729,12 +1628,16 @@ void updateBonds(chai3d::cWorld* world) {
     for (int i = 0; i < numAtoms; i++) {
       for (int j = i + 1; j < numAtoms; j++) {
         double distance = cDistance(atoms[i]->getLocalPos(), atoms[j]->getLocalPos());
+        auto &neighbors = atoms[i]->bondedAtoms;
+        auto neighbor = std::find(neighbors.begin(), neighbors.end(), atoms[j]);
         // Atom pairs closer than this threshold are considered bonded for rendering.
         if (distance < (1.2 * (atoms[i]->getRadius() + atoms[j]->getRadius()))) {
           bondedPairs.insert(std::make_pair(i, j));
-          atoms[i]->bondedAtoms.insert(atoms[j]);
-        } else {
-          atoms[i]->bondedAtoms.erase(atoms[j]);
+          if (neighbor == neighbors.end()) {
+            neighbors.push_back(atoms[j]);
+          }
+        } else if (neighbor != neighbors.end()) {
+          neighbors.erase(neighbor);
         }
       }
     }
@@ -2185,19 +2088,21 @@ int runApplication(int argc, char *argv[]) {
     }
   }
 
+  if (pbcMode == "on" || pbcMode == "true" || pbcMode == "1" || pbcMode == "yes") {
+    pbcMode = "on";
+  } else if (pbcMode == "off" || pbcMode == "false" || pbcMode == "0" || pbcMode == "no") {
+    pbcMode = "off";
+  } else {
+    pbcMode = "keep";
+  }
+
   printIntro();
   // PLACE ATOMS
-  placeAtoms(world, aseCell, asePbc, argc, argv);
+  placeAtoms(world, aseCell, asePbc, argc, argv, pbcMode);
   drawBoundingBox(world);
   initializeAtomLabels();
   for (int i = 0; i < atoms.size(); i++) {
     initialPositions.push_back(atoms[i]->getLocalPos());
-  }
-
-  if (pbcMode == "on" || pbcMode == "true" || pbcMode == "1" || pbcMode == "yes") {
-    asePbc = {1, 1, 1};
-  } else if (pbcMode == "off" || pbcMode == "false" || pbcMode == "0" || pbcMode == "no") {
-    asePbc = {0, 0, 0};
   }
 
   // determine potential if specified
@@ -2382,14 +2287,35 @@ bool setLiveRepeatZ(int value) {
   return true;
 }
 
-bool projectionModeToggle() {
-  if(projRequest.load() == false) {
-    projRequest.store(true);
-  } else {
-    projRequest.store(false);
+bool setLiveFreeze(bool frozen) {
+  std::lock_guard<std::recursive_mutex> lock(sceneMutex);
+  if (hapticMode.load() == HapticMode::Projection) {
+    return false;
   }
+  freezeAtoms.store(frozen);
   return true;
 }
+
+void projectionModeToggle() {
+  std::lock_guard<std::recursive_mutex> lock(sceneMutex);
+  projRequest = !projRequest;
+}
+
+void setHapticMode(HapticMode mode) {
+  if (mode == HapticMode::Projection) {
+    projectionModeToggle();
+    return;
+  }
+
+  std::lock_guard<std::recursive_mutex> lock(sceneMutex);
+  projRequest = false;
+  if (hapticMode.load() == HapticMode::Projection) {
+    restoreMode = mode;
+  } else {
+    hapticMode.store(mode);
+  }
+}
+
 
 /**
  * @brief Switches the camera view.

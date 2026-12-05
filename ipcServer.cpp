@@ -123,23 +123,21 @@ string handleCommand(const string &line) {
       if (value != "true" && value != "false") {
         return "ERR freeze must be true or false";
       }
-      if(hapticMode.load() != HapticMode::Projection) {
-        freezeAtoms.store(value == "true");
+      if (setLiveFreeze(value == "true")) {
         return "OK";
-      } else {
-        return "Freeze cannot be toggled during projection mode";
       }
+      return "ERR freeze cannot be toggled during projection mode";
     } else if (key == "mode") {
       if (value == "force") {
-        hapticMode.store(HapticMode::Force);
+        setHapticMode(HapticMode::Force);
       } else if (value == "position") {
-        hapticMode.store(HapticMode::Position);
+        setHapticMode(HapticMode::Position);
       } else if (value == "standby") {
-        hapticMode.store(HapticMode::Standby);
+        setHapticMode(HapticMode::Standby);
       } else if (value == "projection") {
-        projectionModeToggle();
+        setHapticMode(HapticMode::Projection);
       } else {
-        return "ERR mode must be force, position, or standby";
+        return "ERR mode must be force, position, projection, or standby";
       }
       return "OK";
     } else if (key == "potential") {

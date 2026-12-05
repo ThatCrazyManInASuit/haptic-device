@@ -49,6 +49,7 @@ extern int height;
 extern cScope *scope;
 
 extern std::atomic<bool> freezeAtoms;
+bool setLiveFreeze(bool frozen);
 
 // debug rendering toggles: control whether atoms, force vectors, and bonds
 // are drawn each frame. Changeable at runtime via hotkeys 1/2/3 or the IPC
@@ -171,7 +172,8 @@ bool setLiveRepeatZ(int value);
 /**
  * @brief Toggles projection mode
  */
-bool projectionModeToggle();
+void projectionModeToggle();
+void setHapticMode(HapticMode mode);
 
 extern bool showDebug; // debug menu toggle
 extern std::vector<chai3d::cLabel *> debugLabels; // debug labels 
